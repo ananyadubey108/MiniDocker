@@ -1,0 +1,515 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiniDocker Control Center</title>
+<style>
+:root {
+  color-scheme: dark;
+  font-family: Inter, system-ui, Arial, sans-serif;
+  background: #0b1020;
+  color: #edf2ff;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 22px 32px; background: #121b30;
+  border-bottom: 1px solid #26344c;
+}
+h1 { margin: 0; font-size: 25px; }
+h2 { font-size: 18px; }
+small, .muted { color: #94a3b8; }
+main { max-width: 1250px; margin: auto; padding: 28px; }
+.panel {
+  background: #151f34; border: 1px solid #293750;
+  border-radius: 14px; padding: 20px; margin-bottom: 20px;
+}
+.stats {
+  display: grid; grid-template-columns: repeat(3, 1fr);
+  gap: 16px; margin-bottom: 20px;
+}
+.stat-value { font-size: 29px; font-weight: 750; margin-top: 8px; }
+input, button {
+  font: inherit; border-radius: 8px; padding: 10px;
+}
+input {
+  color: white; background: #0b1324;
+  border: 1px solid #3b4b65;
+}
+input[type=number] { width: 95px; }
+button {
+  border: 0; color: white; background: #3158ad;
+  cursor: pointer;
+}
+button:hover { filter: brightness(1.2); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+.primary { background: #087f68; }
+.danger { background: #a63547; }
+.grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+  gap: 18px;
+}
+.card {
+  background: #151f34; border: 1px solid #293750;
+  border-radius: 14px; padding: 20px;
+}
+.cardhead {
+  display: flex; justify-content: space-between;
+  align-items: center; gap: 12px;
+}
+.cardhead h2 { margin: 0; }
+.status { font-size: 12px; font-weight: bold; }
+.running { color: #40d5a2; }
+.stopped { color: #fbbf24; }
+.details {
+  display: grid; grid-template-columns: 1fr 1fr;
+  gap: 10px; margin: 18px 0;
+}
+.details div { font-size: 13px; }
+.details strong { display: block; margin-top: 5px; font-size: 15px; }
+.bar {
+  background: #293750; height: 9px;
+  border-radius: 10px; overflow: hidden; margin: 8px 0 14px;
+}
+.fill {
+  height: 100%; width: 0%; background: #38bdf8;
+  transition: width .5s;
+}
+.memory-fill { background: #a78bfa; }
+.controls {
+  display: flex; gap: 8px; flex-wrap: wrap; margin-top: 15px;
+}
+.settings {
+  display: flex; gap: 10px; flex-wrap: wrap;
+  align-items: end; margin-top: 16px;
+  border-top: 1px solid #293750; padding-top: 16px;
+}
+.settings label { display: grid; gap: 5px; font-size: 12px; }
+.chart {
+  width: 100%; height: 85px; background: #0c1629;
+  border-radius: 8px; margin-top: 8px;
+}
+#message { white-space: pre-wrap; font-size: 13px; }
+#login { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+#token { flex: 1; min-width: 220px; }
+@media(max-width:650px) {
+  header { padding: 16px; }
+  main { padding: 14px; }
+  .stats { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>MiniDocker Control Center</h1>
+    <small>Linux Container Runtime · Live Monitoring</small>
+  </div>
+  <span id="connection" class="status stopped">DISCONNECTED</span>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>Connect to MiniDocker</h2>
+    <div id="login">
+      <input id="token" type="password"
+             placeholder="Paste your dashboard API token"
+             autocomplete="off">
+      <button id="connect" class="primary">Connect</button>
+      <button id="disconnect">Disconnect</button>
+    </div>
+    <p class="muted">The token stays in this browser tab's memory. It is not saved to disk.</p>
+    <div id="message" role="status">Enter the token printed by your Python backend.</div>
+  </section>
+
+  <section class="stats">
+    <div class="panel">
+      <small>Total Containers</small>
+      <div class="stat-value" id="total">—</div>
+    </div>
+    <div class="panel">
+      <small>Running Containers</small>
+      <div class="stat-value" id="running">—</div>
+    </div>
+    <div class="panel">
+      <small>Total Memory Usage</small>
+      <div class="stat-value" id="memory">—</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Container Management</h2>
+    <p class="muted">Automatically refreshes every 2 seconds. CPU percentages are measured against one CPU core.</p>
+    <div class="grid" id="containers">
+      <p class="muted">Connect to view containers.</p>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+
+let token = "";
+let busy = false;
+let previous = new Map();
+let history = new Map();
+
+const $ = id => document.getElementById(id);
+
+function message(text) {
+  $("message").textContent = text;
+}
+
+function connection(online) {
+  $("connection").textContent = online ? "CONNECTED" : "DISCONNECTED";
+  $("connection").className =
+    "status " + (online ? "running" : "stopped");
+}
+
+function format(value, suffix = "") {
+  return value == null ? "—" : value + suffix;
+}
+
+function safePercent(value) {
+  return Math.max(0, Math.min(100, value || 0));
+}
+
+async function api(path, method = "GET", body = null) {
+  const options = {
+    method,
+    headers: { "X-MiniDocker-Token": token },
+    cache: "no-store"
+  };
+
+  if (body !== null) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+
+  const response = await fetch(path, options);
+  const data = await response.json();
+
+  if (!response.ok || data.success === false) {
+    throw new Error(data.error || data.output ||
+                    "Request failed: " + response.status);
+  }
+
+  return data;
+}
+
+function make(tag, className, content) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (content !== undefined) element.textContent = content;
+  return element;
+}
+
+function detail(parent, label, value) {
+  const box = make("div");
+  box.append(make("small", "", label));
+  box.append(make("strong", "", String(value)));
+  parent.append(box);
+}
+
+function button(label, className, callback, disabled = false) {
+  const b = make("button", className, label);
+  b.disabled = disabled;
+  b.addEventListener("click", callback);
+  return b;
+}
+
+function drawChart(canvas, values, maxValue, color) {
+  const ctx = canvas.getContext("2d");
+  const width = canvas.width;
+  const height = canvas.height;
+
+  ctx.clearRect(0, 0, width, height);
+  ctx.strokeStyle = "#273a55";
+  ctx.lineWidth = 1;
+
+  for (let i = 1; i < 4; i++) {
+    ctx.beginPath();
+    ctx.moveTo(0, height * i / 4);
+    ctx.lineTo(width, height * i / 4);
+    ctx.stroke();
+  }
+
+  if (values.length < 2) return;
+
+  const ceiling = Math.max(1, maxValue, ...values);
+  ctx.beginPath();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.5;
+
+  values.forEach((value, i) => {
+    const x = i * width / (Math.max(1, values.length - 1));
+    const y = height - 5 -
+      (value / ceiling) * (height - 10);
+
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+
+  ctx.stroke();
+}
+
+async function action(id, operation, payload = {}) {
+  if (busy) return;
+
+  const description = operation + " container " + id;
+
+  if (operation !== "update" &&
+      !confirm("Do you want to " + description + "?")) {
+    return;
+  }
+
+  busy = true;
+  message("Running: " + description);
+
+  try {
+    const result = await api(
+      "/api/containers/" + id + "/" + operation,
+      "POST",
+      payload
+    );
+
+    message(result.output || "Operation successful.");
+    await refresh();
+  } catch (error) {
+    message("ERROR: " + error.message);
+  } finally {
+    busy = false;
+  }
+}
+
+function containerCard(c, cpu) {
+  const card = make("article", "card");
+  const head = make("div", "cardhead");
+  head.append(make("h2", "", c.name));
+  head.append(make("span",
+    "status " + (c.status === "RUNNING" ? "running" : "stopped"),
+    c.status));
+  card.append(head);
+
+  const details = make("div", "details");
+  detail(details, "Container ID", c.id);
+  detail(details, "Host PID", format(c.pid));
+  detail(details, "IP Address", c.ip);
+  detail(details, "Processes", format(c.processes));
+  detail(details, "CPU Limit",
+         format(c.cpu_limit_percent, "%"));
+  detail(details, "Memory Limit",
+         format(c.memory_limit_mib, " MiB"));
+  card.append(details);
+
+  card.append(make("small", "",
+    "CPU Usage: " + (cpu == null ? "Collecting..." :
+                     cpu.toFixed(2) + "%")));
+
+  const cpuBar = make("div", "bar");
+  const cpuFill = make("div", "fill");
+  cpuFill.style.width = safePercent(cpu) + "%";
+  cpuBar.append(cpuFill);
+  card.append(cpuBar);
+
+  card.append(make("small", "",
+    "Memory: " + format(c.memory_usage_mib, " MiB")));
+
+  const memBar = make("div", "bar");
+  const memFill = make("div", "fill memory-fill");
+  const ratio = c.memory_limit_mib > 0
+    ? c.memory_usage_mib / c.memory_limit_mib * 100 : 0;
+  memFill.style.width = safePercent(ratio) + "%";
+  memBar.append(memFill);
+  card.append(memBar);
+
+  const samples = history.get(c.id) || {cpu: [], mem: []};
+  card.append(make("small", "", "CPU History"));
+  const cpuChart = make("canvas", "chart");
+  cpuChart.width = 450;
+  cpuChart.height = 85;
+  card.append(cpuChart);
+
+  card.append(make("small", "", "Memory History (MiB)"));
+  const memChart = make("canvas", "chart");
+  memChart.width = 450;
+  memChart.height = 85;
+  card.append(memChart);
+
+  const controls = make("div", "controls");
+  const running = c.status === "RUNNING";
+  controls.append(
+    button("Start", "primary", () => action(c.id, "start"), running),
+    button("Stop", "danger", () => action(c.id, "stop"), !running),
+    button("Restart", "", () => action(c.id, "restart"), !running)
+  );
+  card.append(controls);
+
+  if (running) {
+    const settings = make("div", "settings");
+
+    const cpuLabel = make("label", "", "CPU Limit (%)");
+    const cpuInput = make("input");
+    cpuInput.type = "number";
+    cpuInput.min = "1";
+    cpuInput.max = "100";
+    cpuInput.value = c.cpu_limit_percent ?? 50;
+    cpuLabel.append(cpuInput);
+
+    const memLabel = make("label", "", "Memory Limit (MiB)");
+    const memInput = make("input");
+    memInput.type = "number";
+    memInput.min = "16";
+    memInput.max = "4096";
+    memInput.value = c.memory_limit_mib ?? 100;
+    memLabel.append(memInput);
+
+    settings.append(cpuLabel, memLabel);
+    settings.append(button("Apply Limits", "primary", () => {
+      const newCpu = Number(cpuInput.value);
+      const newMem = Number(memInput.value);
+
+      if (!Number.isInteger(newCpu) ||
+          newCpu < 1 || newCpu > 100 ||
+          !Number.isInteger(newMem) ||
+          newMem < 16 || newMem > 4096) {
+        message("Invalid CPU or memory limit.");
+        return;
+      }
+
+      action(c.id, "update", {
+        cpu: newCpu,
+        memory: newMem
+      });
+    }));
+
+    card.append(settings);
+  }
+
+  requestAnimationFrame(() => {
+    drawChart(cpuChart, samples.cpu,
+              c.cpu_limit_percent || 100, "#38bdf8");
+    drawChart(memChart, samples.mem,
+              c.memory_limit_mib || 100, "#a78bfa");
+  });
+
+  return card;
+}
+
+async function refresh() {
+  if (!token || busy) return;
+
+  const result = await api("/api/containers");
+  const containers = result.containers;
+  const now = performance.now();
+
+  $("total").textContent = containers.length;
+  $("running").textContent =
+    containers.filter(c => c.status === "RUNNING").length;
+
+  const totalMem = containers.reduce(
+    (sum, c) => sum + (c.memory_usage_mib || 0), 0
+  );
+  $("memory").textContent = totalMem.toFixed(2) + " MiB";
+
+  const area = $("containers");
+  area.replaceChildren();
+
+  if (!containers.length) {
+    area.append(make("p", "muted", "No containers found."));
+  }
+
+  for (const c of containers) {
+    let cpu = null;
+    const old = previous.get(c.id);
+
+    if (c.status === "RUNNING" &&
+        old &&
+        old.pid === c.pid &&
+        old.usage != null &&
+        c.cpu_usage_usec != null) {
+      const elapsed = (now - old.time) * 1000;
+      const used = c.cpu_usage_usec - old.usage;
+
+      if (elapsed > 0 && used >= 0) {
+        cpu = used / elapsed * 100;
+      }
+    }
+
+    previous.set(c.id, {
+      pid: c.pid,
+      usage: c.cpu_usage_usec,
+      time: now
+    });
+
+    if (!history.has(c.id)) {
+      history.set(c.id, {cpu: [], mem: []});
+    }
+
+    const samples = history.get(c.id);
+    samples.cpu.push(cpu ?? 0);
+    samples.mem.push(c.memory_usage_mib ?? 0);
+    samples.cpu = samples.cpu.slice(-30);
+    samples.mem = samples.mem.slice(-30);
+
+    area.append(containerCard(c, cpu));
+  }
+
+  connection(true);
+}
+
+async function connect() {
+  token = $("token").value.trim();
+
+  if (!token) {
+    message("Please enter the dashboard token.");
+    return;
+  }
+
+  $("token").value = "";
+
+  try {
+    await api("/api/health");
+    message("Connected successfully. Live monitoring enabled.");
+    await refresh();
+  } catch (error) {
+    token = "";
+    connection(false);
+    message("Connection failed: " + error.message);
+  }
+}
+
+$("connect").addEventListener("click", connect);
+
+$("token").addEventListener("keydown", event => {
+  if (event.key === "Enter") connect();
+});
+
+$("disconnect").addEventListener("click", () => {
+  token = "";
+  previous.clear();
+  history.clear();
+  connection(false);
+  $("containers").replaceChildren();
+  $("total").textContent = "—";
+  $("running").textContent = "—";
+  $("memory").textContent = "—";
+  message("Disconnected.");
+});
+
+setInterval(async () => {
+  if (!token || busy) return;
+
+  try {
+    await refresh();
+  } catch (error) {
+    connection(false);
+    message("Connection error: " + error.message);
+  }
+}, 2000);
+</script>
+</body>
+</html>
